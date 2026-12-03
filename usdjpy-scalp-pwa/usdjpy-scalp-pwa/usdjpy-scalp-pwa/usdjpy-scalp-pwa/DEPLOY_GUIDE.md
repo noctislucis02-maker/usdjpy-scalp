@@ -1,0 +1,119 @@
+# デプロイガイド（Gemini API ＋ Vercel ＋ スマホのホーム画面追加）
+
+所要時間の目安：30分。必要なもの：Googleアカウント、GitHubアカウント、Vercelアカウント（GitHubでサインアップ可）、Node.js 22 以上。
+
+> 料金・無料枠・画面の文言は 2026年12月時点の情報です。変わることがあるので、各サービスの画面を正としてください。
+
+---
+
+## 1. Gemini API キーを取得する（Google AI Studio）
+
+1. https://aistudio.google.com/ を開き、Googleアカウントでログイン
+2. 左メニュー（またはトップ）の **「Get API key」** → **「Create API key」**
+3. プロジェクトを選ぶ（初めてなら新規作成でOK）→ 作成されたキーをコピー
+4. `.env.local` と Vercel の `GEMINI_API_KEY` に貼り付ける
+
+### 無料枠について
+- AI Studio で作ったキーは、無料枠（1分あたり・1日あたりの回数制限あり）でそのまま使えます。**上限はプロジェクト単位**で、AI Studio の **Rate limits** 画面で現在の値を確認できます。1日の上限は米国太平洋時間の0時（日本時間 16〜17時）にリセットされます。
+- このアプリは1回の更新で Gemini を **1回だけ** 呼びます（Google検索で最新情報を確認しつつ、そのまま分析JSONを出力）。SDKの自動リトライも無効にしてあり、失敗直後は一定時間ボタンが押せなくなるため、無料枠を連打で使い切ることはありません。
+- Google検索グラウンディングにも別枠の上限があります。足りない場合は Google AI Studio で課金（Billing）を有効にしてください。
+- 無料枠では、送った内容がGoogleのサービス改善に使われる場合があります（料金ページの記載を確認してください）。為替データとニュースだけなので通常は問題ありませんが、気になる場合は有料枠にしてください。
+
+### モデルについて（重要）
+- 使うモデルは `GEMINI_MODEL` で決まります（未設定時 `gemini-2.5-flash`）。**指定したモデルだけを使い、別モデルへの自動切替はしません。**
+- ただしGoogleは、**2.5系モデルの利用を過去に使ったことのあるユーザーに限定**しており、新規プロジェクトには最新の Flash（`gemini-3.8-flash`）などを推奨しています。新しく作ったキーでは 2.5-flash が使えない可能性があります。
+- 使えない場合は「GEMINI_MODEL「gemini-2.5-flash」はこのAPIキーでは使えません」と表示されます。`GEMINI_MODEL=gemini-3.8-flash` に変更して（Vercelでは Redeploy して）ください。
+- 2.5 系は「Google検索」と「JSONスキーマ指定」を同時に使えないため、プロンプトでJSONを指示して1回で取得します。Gemini 3 以降は両方を同時に使って1回で取得します（`GEMINI_JSON_MODE=auto` が自動で選びます）。
+
+---
+
+## 2. 為替データ・ニュース検索のキー（README の「APIキーの取得」も参照）
+
+| 変数 | 必須 | 取得先 |
+| --- | --- | --- |
+| `FX_DATA_API_KEY` | 必須（`FX_DATA_PROVIDER=yahoo` のときは不要） | https://twelvedata.com/register（無料・カード不要） |
+| `SEARCH_API_KEY` | 任意 | https://app.tavily.com（無料・カード不要）。Google検索グラウンディングの補完 |
+
+---
+
+## 3. ローカルで確認する
+
+```bash
+npm install
+cp .env.example .env.local      # GEMINI_API_KEY・FX_DATA_API_KEY・APP_PASSCODE を記入
+npm run build                   # 型エラー・ビルドエラーがないことを確認
+npm start                       # http://localhost:3000
+APP_PASSCODE=（設定した値） npm run test:api   # 別ターミナルで API の動作確認（Gemini を1回呼びます）
+```
+
+`test:api` は次を確認します：パスコード不一致で 401 になる → 設定状況 → 分析の進捗 → 返ってきたJSONの形。
+
+> `.env.local` は `.gitignore` で除外済みです（`git status` に出てこないことを確認してから push してください）。
+
+---
+
+## 4. Vercel にデプロイする
+
+1. GitHub に新しい **Private** リポジトリを作り、プロジェクトを push
+   ```bash
+   git init && git add . && git commit -m "first commit"
+   git branch -M main
+   git remote add origin https://github.com/<you>/usdjpy-scalp-pwa.git
+   git push -u origin main
+   ```
+2. https://vercel.com/new → リポジトリを **Import**（Framework Preset は自動で Next.js）
+3. **Environment Variables** に次を登録（Production / Preview 両方にチェック）
+
+   | Name | 値の例 | 備考 |
+   | --- | --- | --- |
+   | `GEMINI_API_KEY` | `AIza...` | 必須 |
+   | `GEMINI_MODEL` | `gemini-2.5-flash` | 省略可。使えない場合は `gemini-3.8-flash` |
+   | `FX_DATA_PROVIDER` | `twelvedata` | 省略可 |
+   | `FX_DATA_API_KEY` | （Twelve Data のキー） | 必須 |
+   | `FX_DATA_FALLBACK_PROVIDER` | `yahoo` | 任意 |
+   | `SEARCH_API_KEY` | （Tavily のキー） | 任意 |
+   | `APP_PASSCODE` | 推測されにくい8文字以上 | **公開URLなので必ず設定** |
+
+4. **Deploy** → 発行された `https://xxxx.vercel.app` を開き、パスコード画面が出ることを確認
+5. 環境変数（`GEMINI_MODEL` など）をあとから変えたときは **Deployments → 最新の … → Redeploy** で反映されます。反映されたかは `BASE_URL=https://xxxx.vercel.app APP_PASSCODE=（値） npm run test:api` の最初に表示される `providers.model`、または画面の「要確認・注意」欄の「分析モデル」で確認できます
+
+### 補足
+- Node.js は 22 以上が必要です（`package.json` の `engines` で指定済み。Vercel の **Settings → General → Node.js Version** でも 22.x 以上を選べます）。
+- AI分析は（検索込みの1回の呼び出しで）20〜60秒かかることがあります。`/api/analyze` は `maxDuration = 120` 秒に設定済み（プランの上限内で有効）。タイムアウトする場合は `GEMINI_MODEL` に速いモデル（Flash-Lite 系）を指定してください。
+- パスコードはブラウザに保存され、APIへはヘッダー `x-app-passcode` で送られます。HTTPS（Vercelは標準でHTTPS）で使ってください。変更したいときは `APP_PASSCODE` を変えて Redeploy すれば、各端末で再入力を求められます。
+- 同じIPから1分間に10回パスコードを間違えると、一時的に受け付けなくなります（総当たり対策）。
+
+---
+
+## 5. スマホのホーム画面に追加する
+
+### iPhone（Safari）
+1. **Safari** で `https://xxxx.vercel.app` を開く（Chrome など他のブラウザではなく Safari で）
+2. パスコードを入力して画面が表示されることを確認
+3. 画面下の **共有ボタン**（□に↑のアイコン）をタップ
+   - iOS のバージョンや表示設定によっては、まずアドレスバー横の **「…」** をタップしてから **「共有」**
+4. 一覧を下にスクロールして **「ホーム画面に追加」**
+5. 名前（「スキャル・ナビ」）を確認して **「追加」**
+6. ホーム画面のアイコンから起動すると、アドレスバーのない全画面アプリとして開きます
+
+### Android（Chrome）
+1. **Chrome** で `https://xxxx.vercel.app` を開く
+2. パスコードを入力して画面が表示されることを確認
+3. 右上の **︙（メニュー）** → **「アプリをインストール」**（表示されない場合は **「ホーム画面に追加」** → **「インストール」**）
+   - 画面下に「インストール」の案内が出た場合はそれをタップしてもOK
+4. ホーム画面（またはアプリ一覧）のアイコンから起動
+
+### うまくいかないとき
+- **アイコンが表示されない／全画面にならない**：一度ホーム画面のアイコンを削除し、ブラウザでページを再読み込みしてから追加し直す
+- **古い画面のまま**：アプリを完全に終了して開き直す（Service Worker が新しい版に切り替わります）
+- **パスコード画面が毎回出る**：プライベートブラウズでは保存できません。通常モードで開いてください
+- **「更新できませんでした」**：トーストの理由を確認（キー未設定・上限到達など）。前回の分析は表示されたままです
+
+---
+
+## 6. セキュリティのチェックリスト
+- [ ] `.env.local` を Git に含めていない（`.gitignore` 済み）
+- [ ] キーに `NEXT_PUBLIC_` を付けていない
+- [ ] Vercel に `APP_PASSCODE` を設定した
+- [ ] GitHub リポジトリは Private
+- [ ] Google AI Studio で使用量を時々確認（想定外の利用がないか）
