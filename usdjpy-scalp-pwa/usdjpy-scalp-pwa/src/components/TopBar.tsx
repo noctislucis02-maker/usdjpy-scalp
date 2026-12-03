@@ -10,7 +10,6 @@ const SOURCE_LABEL = { sample: "サンプル", api: "API", ai: "AI分析" } as c
 
 const STEPS: { stage: AnalyzeStage; label: string }[] = [
   { stage: "fx", label: "最新レート取得中" },
-  { stage: "search", label: "指標・ニュース検索" },
   { stage: "ai", label: "AI相場分析中..." },
 ];
 
@@ -19,17 +18,21 @@ export default function TopBar({
   clock,
   progress,
   savedAtJst,
+  cooldownSec,
   onRefresh,
 }: {
   snapshot: MarketSnapshot;
   clock: JstClock | null;
   progress: AnalyzeProgress | null;
   savedAtJst: string | null;
+  /** 失敗後の再実行待ち（秒）。0 なら押せる */
+  cooldownSec: number;
   onRefresh: () => void;
 }) {
   const { quote, meta } = snapshot;
   const up = quote.change >= 0;
   const loading = !!progress;
+  const waiting = !loading && cooldownSec > 0;
 
   return (
     <header className="pt-safe sticky top-0 z-30 border-b border-line/60 bg-night/90 backdrop-blur-md">
@@ -58,7 +61,7 @@ export default function TopBar({
         <button
           type="button"
           onClick={onRefresh}
-          disabled={loading}
+          disabled={loading || waiting}
           aria-busy={loading}
           className="btn shrink-0 flex-col gap-0 bg-buy/15 px-3 py-1.5 text-buy ring-1 ring-buy/50 disabled:opacity-80"
           aria-label="相場データ更新（AI分析反映）"
@@ -68,7 +71,7 @@ export default function TopBar({
               <path d="M21 12a9 9 0 1 1-2.64-6.36" />
               <path d="M21 4v5h-5" />
             </svg>
-            {loading ? "更新中…" : "相場データ更新"}
+            {loading ? "更新中…" : waiting ? `再実行まで ${cooldownSec}秒` : "相場データ更新"}
           </span>
           <span className="text-[9px] font-semibold opacity-80">
             {savedAtJst ? `最終 ${savedAtJst.slice(5)}` : "AI分析反映"}
@@ -81,7 +84,10 @@ export default function TopBar({
         <div className="flex items-center gap-1.5 border-t border-line/50 px-3 py-1.5 text-[11px]" role="status">
           {STEPS.map((s, i) => {
             const done = progress.done.includes(s.stage);
-            const active = progress.stage === s.stage || (s.stage === "ai" && progress.stage === "validate");
+            const active =
+              progress.stage === s.stage ||
+              (s.stage === "fx" && progress.stage === "search") ||
+              (s.stage === "ai" && progress.stage === "validate");
             return (
               <span key={s.stage} className="flex items-center gap-1.5">
                 {i > 0 && <span className="text-mute">→</span>}

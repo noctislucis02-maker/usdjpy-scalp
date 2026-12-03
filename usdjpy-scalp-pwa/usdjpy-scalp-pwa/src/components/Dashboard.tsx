@@ -37,6 +37,8 @@ function DashboardInner() {
   const [snapshot, setSnapshot] = useState<MarketSnapshot>(SAMPLE_SNAPSHOT);
   const [savedAtJst, setSavedAtJst] = useState<string | null>(null);
   const [progress, setProgress] = useState<AnalyzeProgress | null>(null);
+  const [cooldownUntil, setCooldownUntil] = useState(0);
+  const [cooldownSec, setCooldownSec] = useState(0);
   const busy = useRef(false); // 二重送信防止（state 更新より先に効く）
   const clock = useJstClock();
   const toast = useToast();
@@ -50,8 +52,21 @@ function DashboardInner() {
     }
   }, []);
 
+  // 失敗後の待ち時間カウントダウン（この間はボタンを押せない＝APIへの連打を防ぐ）
+  useEffect(() => {
+    if (!cooldownUntil) return;
+    const tick = () => {
+      const sec = Math.max(0, Math.ceil((cooldownUntil - Date.now()) / 1000));
+      setCooldownSec(sec);
+      if (sec === 0) setCooldownUntil(0);
+    };
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [cooldownUntil]);
+
   const handleRefresh = useCallback(async () => {
-    if (busy.current) return;
+    if (busy.current || Date.now() < cooldownUntil) return;
     busy.current = true;
     setProgress({ stage: "fx", done: [] });
     try {
@@ -67,16 +82,17 @@ function DashboardInner() {
       });
     } catch (e) {
       const err = e instanceof AnalyzeError ? e : new AnalyzeError(e instanceof Error ? e.message : "不明なエラー");
+      if (err.retryAfterSec && err.code !== "MISSING_API_KEY") setCooldownUntil(Date.now() + err.retryAfterSec * 1000);
       toast({
         tone: "error",
         title: "更新できませんでした（前回のデータを表示中）",
-        detail: err.retryAfterSec ? `${err.message}（約${err.retryAfterSec}秒後に再試行できます）` : err.message,
+        detail: err.retryAfterSec && !err.message.includes("秒") ? `${err.message}（約${err.retryAfterSec}秒後に再実行できます）` : err.message,
       });
     } finally {
       busy.current = false;
       setProgress(null);
     }
-  }, [toast]);
+  }, [toast, cooldownUntil]);
 
   // 初回描画（SSR）では時刻依存の判定をしない＝ハイドレーション差異を防ぐ
   const tradingMin = clock?.tradingMinutes ?? -1;
@@ -84,7 +100,14 @@ function DashboardInner() {
 
   return (
     <div className="mx-auto min-h-dvh max-w-md">
-      <TopBar snapshot={snapshot} clock={clock} progress={progress} savedAtJst={savedAtJst} onRefresh={handleRefresh} />
+      <TopBar
+        snapshot={snapshot}
+        clock={clock}
+        progress={progress}
+        savedAtJst={savedAtJst}
+        cooldownSec={cooldownSec}
+        onRefresh={handleRefresh}
+      />
 
       <main className="space-y-7 px-3 pb-28 pt-3">
         <OverviewSection snapshot={snapshot} evaluation={evaluation} />

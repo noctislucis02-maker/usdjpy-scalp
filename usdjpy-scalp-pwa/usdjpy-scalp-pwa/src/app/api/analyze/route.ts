@@ -3,6 +3,7 @@ import { analyzeMarket } from "@/server/analyze";
 import { toAppError } from "@/server/errors";
 import { assertAuthorized, passcodeRequired } from "@/server/auth";
 import { getConfig } from "@/server/config";
+import { chooseStrategy } from "@/server/ai/gemini";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -85,9 +86,13 @@ export async function GET(req: Request) {
       passcode: passcodeRequired(),
     },
     providers: {
+      // 実際に generateContent に渡すモデル名（process.env.GEMINI_MODEL、未設定時は既定値）
       model: c.geminiModel,
-      fallbackModel: c.geminiFallbackModel,
+      modelSource: process.env.GEMINI_MODEL?.trim() ? "GEMINI_MODEL" : "default",
       grounding: c.grounding,
+      jsonMode: c.jsonMode,
+      strategy: chooseStrategy(c.geminiModel, c.grounding, c.jsonMode),
+      geminiCallsPerUpdate: 1,
       fx: c.fxProvider,
       fxFallback: c.fxFallbackProvider,
       search: c.searchProvider,

@@ -3,7 +3,7 @@
 ドル円のスキャルピング・時間帯トレード向け、スマホ優先のPWA。
 Next.js 15（App Router）＋ TypeScript ＋ Tailwind CSS 3 ＋ Google Gemini API（`@google/genai`）。
 
-- 「相場データ更新（AI分析反映）」で、最新レート取得 → Google検索で本日の指標・ニュース確認 → Gemini でJSON構造化 → 画面全体を更新
+- 「相場データ更新（AI分析反映）」で、最新レート取得 → Gemini（Google検索グラウンディング付き・**1回の呼び出し**）で分析JSONを生成 → 画面全体を更新
 - パスコード保護（`APP_PASSCODE`）、ホーム画面に追加できるPWA
 
 **デプロイとスマホへの追加手順は [DEPLOY_GUIDE.md](./DEPLOY_GUIDE.md) を参照。**
@@ -32,15 +32,15 @@ npm run test:api               # 別ターミナルで /api/analyze を検証（
 | 変数 | 必須 | 既定 | 説明 |
 | --- | --- | --- | --- |
 | `GEMINI_API_KEY` | ✓ | | Google AI Studio で取得 |
-| `GEMINI_MODEL` | | `gemini-2.5-flash` | 分析モデル |
-| `GEMINI_FALLBACK_MODEL` | | `gemini-3.8-flash` | 主モデルが使えないときの予備（空でフォールバックなし） |
-| `GEMINI_GROUNDING` | | `two-stage` | `two-stage`／`single`（Gemini 3以降）／`off` |
+| `GEMINI_MODEL` | | `gemini-2.5-flash` | 分析モデル。**指定したモデルだけを使う**（自動切替なし） |
+| `GEMINI_GROUNDING` | | `on` | `on`／`off`（旧値 `two-stage`・`single` は `on` 扱い） |
+| `GEMINI_JSON_MODE` | | `auto` | `auto`／`schema`／`prompt`（下記） |
 | `FX_DATA_PROVIDER` | | `twelvedata` | `twelvedata`／`yahoo`（キー不要・非公式）／`alphavantage`（有料） |
 | `FX_DATA_API_KEY` | ✓※ | | Twelve Data のキー（※yahoo なら不要） |
 | `FX_DATA_FALLBACK_PROVIDER` | | | 例 `yahoo` |
 | `SEARCH_PROVIDER` / `SEARCH_API_KEY` | | | 任意。Tavily／Brave の結果をGoogle検索の補完として渡す |
 | `APP_PASSCODE` | 公開時は必須 | | 設定するとパスコード画面とAPIの401保護が有効 |
-| `ANALYZE_MIN_INTERVAL_SEC` | | `30` | この秒数以内の再実行は直前の結果を返す |
+| `ANALYZE_MIN_INTERVAL_SEC` | | `30` | 成功後この秒数以内の再実行は直前の結果を返す |
 | `ANALYZE_MOCK` | | `0` | `1` で外部APIを呼ばずサンプルを返す |
 
 キーは `.env.local`（`.gitignore` 済み）か Vercel の Environment Variables にだけ書き、`NEXT_PUBLIC_` は付けないでください。
@@ -53,19 +53,27 @@ npm run test:api               # 別ターミナルで /api/analyze を検証（
 [ボタン] ─POST /api/analyze（ヘッダー x-app-passcode, Accept: application/x-ndjson）→ サーバー
   ① 為替データ取得（1H/15M/5M/1M 四本値）＋ 任意の外部検索            進捗: 最新レート取得中
   ② 計算：前日高安（NYクローズ基準）・スイング高安・ATR・東京レンジ・キリ番
-  ③ Gemini 1段目：tools: [{ googleSearch: {} }]                     進捗: Google検索で指標・ニュース確認中
-       本日の指標（時刻JST・予想・前回）・要人発言・ニュース・OPを調べ、分析メモを作成
-  ④ Gemini 2段目：responseMimeType=application/json ＋ responseJsonSchema   進捗: AI相場分析中（JSON構造化）
-       市場データ＋1段目のメモ＋出典URLから、スキーマどおりのJSONを生成
-  ⑤ 検証・補正 → MarketSnapshot（画面の型と同一）を返す
+  ③ Gemini を1回だけ呼ぶ：tools: [{ googleSearch: {} }] で本日の指標・要人発言・ニュースを確認しつつ分析JSONを出力
+                                                                       進捗: AI相場分析中
+  ④ 検証・補正 → MarketSnapshot（画面の型と同一）を返す
 ```
 
-### なぜ2段階か
-Gemini 2.5 系は、Google検索グラウンディングとJSONスキーマ指定を同じリクエストで使うと 400 エラーになります。そのため既定では「1段目で検索・分析 → 2段目でJSON化」に分けています。
-Gemini 3 以降は1回でも可能なので、`GEMINI_GROUNDING=single` を選べます（拒否されたら自動で2段階に切り替え）。
+### Gemini の呼び出しは1回の更新につき1回
+| GEMINI_MODEL | 方式（`GEMINI_JSON_MODE=auto`） | 呼び出し |
+| --- | --- | --- |
+| Gemini 3 以降（例 `gemini-3.8-flash`） | Google検索 ＋ `responseJsonSchema` を同じリクエストで（公式に併用可） | 1回 |
+| Gemini 2.x（例 `gemini-2.5-flash`） | Google検索 ＋ プロンプトにJSONスキーマを埋め込み、応答テキストからJSONを取り出す（2.5は検索とスキーマ指定を同時に使うと400になるため） | 1回 |
+| `GEMINI_GROUNDING=off` | 検索なし ＋ `responseJsonSchema` | 1回 |
 
-### モデルのフォールバック
-Googleは 2.5 系モデルの提供を「過去に利用したユーザー」に限定しており、新規プロジェクトでは使えない場合があります。主モデルが 404／提供終了で失敗したら `GEMINI_FALLBACK_MODEL` で自動的に再実行し、画面の「要確認・注意」に記録します。
+- `process.env.GEMINI_MODEL` をリクエストごとに読み、そのモデルだけで `generateContent` を呼びます。引用符や `models/` 接頭辞が付いていても取り除きます。別モデルへの自動切替はしません。
+- 実際に使われたモデルは `GET /api/analyze` の `providers.model`、画面の「要確認・注意」欄（分析モデル）、サーバーログ `[analyze] model=… geminiCalls=1` で確認できます。
+
+### リトライ連打の防止
+- **SDKの自動リトライは無効**（`httpOptions.retryOptions.attempts = 1`）。
+- **同じリクエスト内で再呼び出ししない**：モデルが使えない・検索とスキーマの併用不可・JSONが読めない、いずれも1回で止めてエラーを返します。
+- **失敗後は待機**：429（上限）は60秒、混雑・キー不正・モデル不可は30秒、JSON解析失敗・タイムアウトは20秒。この間は為替APIもGeminiも呼ばずに同じエラーを返し、ボタンも「再実行まで N秒」で押せなくなります。キー未設定・パスコード不一致は外部APIを呼ぶ前に止まるので待機なし。
+- **同時リクエストは1回の分析を共有**、成功後 `ANALYZE_MIN_INTERVAL_SEC` 秒以内は直前の結果を返します。
+- ※ サーバー側の待機・共有はサーバーのインスタンス単位です（Vercelで複数インスタンスに分かれた場合は、画面側の待機が連打を防ぎます）。
 
 ### 分析ルール（プロンプトで厳守させ、サーバーでも検証）
 - **ダウ理論×MTF**：1H/15M（上位足）と 5M/1M（短期足）の高値・安値の切り上げ／切り下げ、推進波／調整波
@@ -114,11 +122,11 @@ src/
   server/                    サーバー専用（キーを扱うのはここだけ）
     config.ts                  環境変数
     auth.ts                    パスコード検証・総当たり対策
-    analyze.ts                 処理の流れ・連打対策・モック
+    analyze.ts                 処理の流れ・失敗後の待機・連打対策・モック
     fx/providers.ts            Twelve Data / Yahoo / Alpha Vantage
     market/indicators.ts       前日高安・ダウ構造・ATR・東京レンジ・ロンフィク時刻
     search/search.ts           Tavily / Brave（任意）
-    ai/gemini.ts               Gemini 呼び出し（2段階・single・フォールバック）
+    ai/gemini.ts               Gemini 呼び出し（1回・リトライなし）
     ai/prompt.ts               分析ルール・検索指示
     ai/schema.ts               JSONスキーマ
     sanitize.ts                AI出力の検証・補正・マージ
@@ -126,6 +134,7 @@ src/
   lib/auth.ts                パスコード保存・ヘッダー
   lib/api.ts                 進捗ストリームの受信
 scripts/check-api.mjs        npm run test:api
+scripts/check-layout.mjs     npm run build の直前に入れ子のコピーを検出（prebuild）
 DEPLOY_GUIDE.md              キー取得・Vercel・ホーム画面追加
 ```
 

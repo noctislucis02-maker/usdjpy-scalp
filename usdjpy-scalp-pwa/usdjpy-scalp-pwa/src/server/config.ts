@@ -7,17 +7,25 @@ import { AppError } from "./errors";
 export type FxProviderName = "twelvedata" | "alphavantage" | "yahoo";
 export type SearchProviderName = "tavily" | "brave" | "none";
 /**
- * two-stage : 1段目 Google検索グラウンディングで最新情報取得・分析 → 2段目 JSONスキーマで構造化（全モデル対応・既定）
- * single    : 検索＋JSONスキーマを1回で（Gemini 3 以降のみ。失敗したら自動で two-stage に切替）
- * off       : Google検索を使わない（外部検索APIの結果だけで分析）
+ * on  : Google検索グラウンディングを使う（既定）。1回の呼び出しで検索・分析・JSON出力まで行う
+ * off : Google検索を使わない（外部検索APIの結果だけで分析）
+ * ※ 旧設定値 "two-stage" / "single" は "on" として扱う（どちらも1回の呼び出しになる）
  */
-export type GroundingMode = "two-stage" | "single" | "off";
+export type GroundingMode = "on" | "off";
+
+/**
+ * JSONの出し方
+ * auto   : モデル名から判定（Gemini 3 以降 → schema、それ以外 → prompt）
+ * schema : responseJsonSchema（検索と併用できるのは Gemini 3 以降のみ）
+ * prompt : プロンプトでJSONを指示し、応答テキストから取り出す（2.5 系で検索と併用する方法）
+ */
+export type JsonMode = "auto" | "schema" | "prompt";
 
 export interface ServerConfig {
   geminiApiKey: string;
   geminiModel: string;
-  geminiFallbackModel: string | null;
   grounding: GroundingMode;
+  jsonMode: JsonMode;
   fxProvider: FxProviderName;
   fxApiKey: string;
   fxFallbackProvider: FxProviderName | null;
@@ -29,7 +37,16 @@ export interface ServerConfig {
 
 const FX_PROVIDERS: FxProviderName[] = ["twelvedata", "alphavantage", "yahoo"];
 const SEARCH_PROVIDERS: SearchProviderName[] = ["tavily", "brave", "none"];
-const GROUNDING: GroundingMode[] = ["two-stage", "single", "off"];
+const JSON_MODES: JsonMode[] = ["auto", "schema", "prompt"];
+
+/** GEMINI_MODEL の表記ゆれを吸収（前後の空白・引用符・"models/" 接頭辞） */
+export function normalizeModelName(raw: string | undefined): string {
+  return (raw ?? "")
+    .trim()
+    .replace(/^["']|["']$/g, "")
+    .trim()
+    .replace(/^models\//, "");
+}
 
 function pick<T extends string>(value: string | undefined, allowed: T[], fallback: T): T {
   const v = (value ?? "").trim().toLowerCase() as T;
@@ -40,12 +57,12 @@ export function getConfig(): ServerConfig {
   const env = process.env;
   const fallbackRaw = (env.FX_DATA_FALLBACK_PROVIDER ?? "").trim().toLowerCase();
   const searchApiKey = (env.SEARCH_API_KEY ?? "").trim();
-  const fallbackModel = env.GEMINI_FALLBACK_MODEL === undefined ? "gemini-3.8-flash" : env.GEMINI_FALLBACK_MODEL.trim();
   return {
     geminiApiKey: (env.GEMINI_API_KEY ?? "").trim(),
-    geminiModel: (env.GEMINI_MODEL ?? "").trim() || "gemini-2.5-flash",
-    geminiFallbackModel: fallbackModel || null,
-    grounding: pick(env.GEMINI_GROUNDING, GROUNDING, "two-stage"),
+    // 毎リクエストで process.env.GEMINI_MODEL を読む（未設定時のみ既定値）。別モデルへの自動切替はしない
+    geminiModel: normalizeModelName(env.GEMINI_MODEL) || "gemini-2.5-flash",
+    grounding: (env.GEMINI_GROUNDING ?? "").trim().toLowerCase() === "off" ? "off" : "on",
+    jsonMode: pick(env.GEMINI_JSON_MODE, JSON_MODES, "auto"),
     fxProvider: pick(env.FX_DATA_PROVIDER, FX_PROVIDERS, "twelvedata"),
     fxApiKey: (env.FX_DATA_API_KEY ?? "").trim(),
     fxFallbackProvider: FX_PROVIDERS.includes(fallbackRaw as FxProviderName) ? (fallbackRaw as FxProviderName) : null,

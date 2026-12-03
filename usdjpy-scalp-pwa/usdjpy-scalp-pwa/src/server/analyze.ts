@@ -1,12 +1,19 @@
 /**
  * /api/analyze の本体。
  *   1) 為替データ取得（＋任意の外部ニュース検索を並列）
- *   2) Gemini 1段目：Google検索グラウンディングで本日の指標・要人発言・ニュースを確認
- *   3) Gemini 2段目：JSONスキーマで構造化 → 4) 検証・マージ
+ *   2) Gemini を1回だけ呼ぶ（Google検索グラウンディングで最新情報を確認しつつ、分析JSONを出力）
+ *   3) 検証・マージ
+ *
+ * Gemini の呼び出しが増えないための仕組み
+ *   - 1リクエスト＝ generateContent 1回（リトライ・別モデルへの切替・2段階処理なし）
+ *   - 同時リクエストは1回の分析を共有（inflight）
+ *   - 成功後 ANALYZE_MIN_INTERVAL_SEC 秒以内は直前の結果を返す
+ *   - 失敗後はエラーごとの待機秒数（429なら60秒など）が過ぎるまで外部APIを呼ばずに同じエラーを返す
  */
 import type { AnalyzeStage, MarketSnapshot } from "@/types/market";
 import { SAMPLE_SNAPSHOT } from "@/data/sample";
 import { assertConfig, getConfig } from "./config";
+import { AppError, toAppError } from "./errors";
 import { fetchFx } from "./fx/providers";
 import { buildContext } from "./market/indicators";
 import { searchMarketInfo } from "./search/search";
@@ -18,14 +25,26 @@ export type StageCallback = (stage: AnalyzeStage, message: string) => void;
 
 export const STAGE_MESSAGE: Record<AnalyzeStage, string> = {
   fx: "最新レート取得中",
-  search: "Google検索で指標・ニュース確認中",
-  ai: "AI相場分析中（JSON構造化）",
+  search: "ニュース検索中",
+  ai: "AI相場分析中（Google検索で指標・ニュースを確認）",
   validate: "分析結果を検証中",
 };
 
 /* 連打・多重タブ対策：最小間隔内は直前の結果を返す（外部APIの無料枠を守る） */
 let lastResult: { at: number; snapshot: MarketSnapshot } | null = null;
 let inflight: Promise<MarketSnapshot> | null = null;
+/* 失敗直後のボタン連打で外部APIを叩き続けないための待機 */
+let lastFailure: { until: number; error: AppError } | null = null;
+/** 待機させないエラー（外部APIを呼ぶ前に止まるもの） */
+const NO_COOLDOWN = new Set(["MISSING_API_KEY", "UNAUTHORIZED"]);
+const DEFAULT_COOLDOWN_SEC = 20;
+
+/** テスト用 */
+export function resetAnalyzeState() {
+  lastResult = null;
+  inflight = null;
+  lastFailure = null;
+}
 
 export async function analyzeMarket(onStage: StageCallback = () => {}): Promise<MarketSnapshot> {
   const cfg = getConfig();
@@ -38,6 +57,14 @@ export async function analyzeMarket(onStage: StageCallback = () => {}): Promise<
       return withWarning(lastResult.snapshot, `前回の分析から${Math.floor(elapsed)}秒です。API節約のため直前の結果を表示しています（${wait}秒後に再分析できます）。`);
     }
   }
+  if (lastFailure && !cfg.mock) {
+    const remain = Math.ceil((lastFailure.until - Date.now()) / 1000);
+    if (remain > 0) {
+      const { error } = lastFailure;
+      throw new AppError(error.code, `${error.message}（API保護のため、あと${remain}秒は再実行できません）`, error.httpStatus, remain);
+    }
+    lastFailure = null;
+  }
   // 同時に複数リクエストが来たら1回の分析を共有する
   if (inflight) return inflight;
 
@@ -46,25 +73,25 @@ export async function analyzeMarket(onStage: StageCallback = () => {}): Promise<
 
     // レート取得と（任意の）外部検索は並列で開始する
     onStage("fx", STAGE_MESSAGE.fx);
-    const tradeDate = jstTradeDateNow();
     const searchP =
       cfg.searchProvider === "none"
         ? Promise.resolve({ items: [], warnings: cfg.grounding === "off" ? ["ニュース検索なし（GEMINI_GROUNDING=off かつ SEARCH_PROVIDER=none）。経済指標は「要確認」になります。"] : [] })
-        : searchMarketInfo(cfg.searchProvider, cfg.searchApiKey, tradeDate);
+        : searchMarketInfo(cfg.searchProvider, cfg.searchApiKey, jstTradeDateNow());
     searchP.catch(() => {}); // レート取得で失敗した場合の未処理rejection防止
     const fxRes = await fetchFx(cfg.fxProvider, cfg.fxApiKey, cfg.fxFallbackProvider);
     const ctx = buildContext(fxRes.data);
+    if (cfg.searchProvider !== "none") onStage("search", STAGE_MESSAGE.search);
     const searchRes = await searchP;
 
+    onStage("ai", STAGE_MESSAGE.ai);
     const gem = await runGeminiAnalysis({
       apiKey: cfg.geminiApiKey,
       model: cfg.geminiModel,
-      fallbackModel: cfg.geminiFallbackModel,
       grounding: cfg.grounding,
+      jsonMode: cfg.jsonMode,
       userPrompt: buildUserPrompt(ctx, searchRes.items),
-      tradeDate: ctx.tradeDate,
-      onPhase: (phase) => (phase === "research" ? onStage("search", STAGE_MESSAGE.search) : onStage("ai", STAGE_MESSAGE.ai)),
     });
+    console.info(`[analyze] model=${gem.modelUsed} strategy=${gem.strategy} geminiCalls=${gem.calls}`);
 
     onStage("validate", STAGE_MESSAGE.validate);
     return buildSnapshot(gem.analysis, ctx, {
@@ -79,7 +106,16 @@ export async function analyzeMarket(onStage: StageCallback = () => {}): Promise<
   try {
     const snapshot = await inflight;
     lastResult = { at: Date.now(), snapshot };
+    lastFailure = null;
     return snapshot;
+  } catch (e) {
+    const err = toAppError(e);
+    if (!NO_COOLDOWN.has(err.code)) {
+      const sec = err.retryAfterSec ?? DEFAULT_COOLDOWN_SEC;
+      lastFailure = { until: Date.now() + sec * 1000, error: err };
+      err.retryAfterSec = sec;
+    }
+    throw err;
   } finally {
     inflight = null;
   }
