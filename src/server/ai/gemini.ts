@@ -158,6 +158,99 @@ function groundingOf(res: GenResponse): SearchItem[] {
     .map((w) => ({ query, title: w.title || w.uri, url: w.uri, snippet: "" }));
 }
 
+/* ---------------- 429 の詳細（どの上限に当たったか） ---------------- */
+
+export interface QuotaInfo {
+  /** 例 GenerateRequestsPerMinutePerProjectPerModel-FreeTier */
+  quotaIds: string[];
+  /** 例 generativelanguage.googleapis.com/generate_content_free_tier_requests */
+  metrics: string[];
+  /** エラーが示すモデル */
+  models: string[];
+  /** 上限値（"limit: 0" など） */
+  limit: number | null;
+  /** 再試行までの秒数（RetryInfo.retryDelay / "Please retry in 31.0s"） */
+  retryAfterSec: number | null;
+  freeTier: boolean;
+}
+
+/** Gemini API の 429 応答（SDKのエラーメッセージにJSON本文が含まれる）から上限の種類を取り出す */
+export function parseQuotaError(e: unknown): QuotaInfo {
+  const text = e instanceof Error ? e.message : typeof e === "string" ? e : JSON.stringify(e ?? "");
+  const info: QuotaInfo = { quotaIds: [], metrics: [], models: [], limit: null, retryAfterSec: null, freeTier: false };
+  const add = (arr: string[], v: unknown) => {
+    if (typeof v === "string" && v && !arr.includes(v)) arr.push(v);
+  };
+  // JSON本文を探して details を読む
+  const start = text.indexOf("{");
+  if (start >= 0) {
+    try {
+      const body = JSON.parse(text.slice(start)) as { error?: { details?: Record<string, unknown>[] } };
+      for (const d of body.error?.details ?? []) {
+        for (const v of (d.violations as Record<string, unknown>[] | undefined) ?? []) {
+          add(info.quotaIds, v.quotaId);
+          add(info.metrics, v.quotaMetric);
+          add(info.models, (v.quotaDimensions as Record<string, unknown> | undefined)?.model);
+          const qv = Number(v.quotaValue);
+          if (Number.isFinite(qv)) info.limit = qv;
+        }
+        if (typeof d.retryDelay === "string") info.retryAfterSec = Math.ceil(parseFloat(d.retryDelay));
+      }
+    } catch {
+      /* 本文がJSONでなければ下の正規表現で拾う */
+    }
+  }
+  for (const m of text.matchAll(/quotaId["']?\s*[:=]\s*["']?([A-Za-z0-9_-]+)/g)) add(info.quotaIds, m[1]);
+  for (const m of text.matchAll(/(?:quotaMetric["']?\s*[:=]\s*["']?|metric:\s*)([A-Za-z0-9_./-]+)/g)) add(info.metrics, m[1]);
+  for (const m of text.matchAll(/model:\s*([A-Za-z0-9_.-]+)/g)) add(info.models, m[1]);
+  const lim = /limit:\s*(\d+)/.exec(text);
+  if (lim && info.limit === null) info.limit = Number(lim[1]);
+  const retry = /retry in\s*([\d.]+)\s*s/i.exec(text);
+  if (retry && info.retryAfterSec === null) info.retryAfterSec = Math.ceil(parseFloat(retry[1]));
+  info.freeTier = /free_?tier/i.test([...info.quotaIds, ...info.metrics].join(" ") + text);
+  return info;
+}
+
+function describeQuota(q: QuotaInfo): string {
+  const id = q.quotaIds.join(" ");
+  const metric = q.metrics.join(" ");
+  const kind = /search|grounding/i.test(id + metric)
+    ? "Google検索グラウンディングの回数"
+    : /InputTokens|input_token/i.test(id + metric)
+      ? /PerDay/i.test(id) ? "1日あたりの入力トークン数" : "1分あたりの入力トークン数"
+      : /PerDay/i.test(id)
+        ? "1日あたりのリクエスト数"
+        : /PerMinute/i.test(id)
+          ? "1分あたりのリクエスト数"
+          : "利用上限";
+  return kind;
+}
+
+function rateLimitError(e: unknown, model: string, strategy: GeminiResult["strategy"]): AppError {
+  const q = parseQuotaError(e);
+  const kind = describeQuota(q);
+  const usesSearch = strategy !== "schema";
+  const parts = [
+    kind === "利用上限" ? "Gemini API の利用上限に達しました（429" : `Gemini API の${kind}の上限に達しました（429`,
+    q.freeTier ? "・無料枠" : "",
+    q.limit !== null ? `・上限値 ${q.limit}` : "",
+    `・モデル ${q.models[0] ?? model}）。`,
+  ];
+  let hint = "";
+  if (q.limit === 0) {
+    hint = /search|grounding/i.test(q.quotaIds.join(" ") + q.metrics.join(" "))
+      ? "このモデルの無料枠では Google検索グラウンディングが使えません（上限0）。Vercel の環境変数 GEMINI_GROUNDING=off にして Redeploy してください。"
+      : `「${q.models[0] ?? model}」はこのAPIキーの無料枠では使えません（上限0）。Google AI Studio の Rate limits で上限が0でないモデルを GEMINI_MODEL に指定してください。`;
+  } else if (/PerDay/i.test(q.quotaIds.join(" "))) {
+    hint = "1日の上限は米国太平洋時間の0時（日本時間17時）にリセットされます。";
+  } else if (!q.quotaIds.length && usesSearch) {
+    hint = "上限の種類が返されませんでした。無料枠で Google検索グラウンディングが使えないモデルの可能性があります。GEMINI_GROUNDING=off を試してください。";
+  }
+  const retry = q.retryAfterSec ?? (/PerDay/i.test(q.quotaIds.join(" ")) ? 300 : 60);
+  console.warn("[analyze] 429 detail", JSON.stringify({ model, strategy, ...q }));
+  return new AppError("AI_RATE_LIMIT", parts.join("") + hint, 429, Math.min(Math.max(retry, 10), 3600));
+}
+
 /* ---------------- エラー変換 ---------------- */
 
 function statusOf(e: unknown): number {
@@ -179,9 +272,7 @@ function mapGeminiError(e: unknown, model: string, strategy: GeminiResult["strat
     return new AppError("AI_AUTH", "Gemini APIキーが無効です（GEMINI_API_KEY を確認）。", 401, 30);
   }
   if (s === 403) return new AppError("AI_AUTH", "Gemini API へのアクセスが拒否されました（キーの権限・制限を確認）。", 403, 30);
-  if (s === 429 || /RESOURCE_EXHAUSTED|quota/i.test(m)) {
-    return new AppError("AI_RATE_LIMIT", "Gemini API の利用上限（1分または1日あたりの回数）に達しました。", 429, 60);
-  }
+  if (s === 429 || /RESOURCE_EXHAUSTED|quota/i.test(m)) return rateLimitError(e, model, strategy);
   if (s === 503 || s === 500 || /overloaded|UNAVAILABLE/i.test(m)) {
     return new AppError("AI_RATE_LIMIT", "Gemini API が混雑しています。", 503, 30);
   }
